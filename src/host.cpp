@@ -149,7 +149,7 @@ gboolean Host::onAcceptable(gint, GIOCondition, gpointer p) {
 
 void Host::acceptPending() {
     for (;;) {
-        int fd = accept4(listenFd_, nullptr, nullptr, SOCK_CLOEXEC);
+        int fd = net::acceptCloexec(listenFd_);
         if (fd < 0) {
             if (errno == EINTR) continue;
             if (errno != EAGAIN && errno != EWOULDBLOCK)

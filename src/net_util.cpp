@@ -20,13 +20,40 @@ bool setNonBlocking(int fd) {
     return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
 }
 
+namespace {
+[[maybe_unused]] void setCloexec(int fd) {  // unused on Linux
+    int flags = fcntl(fd, F_GETFD, 0);
+    if (flags >= 0) fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+}  // namespace
+
+int socketCloexec(int domain, int type) {
+#ifdef SOCK_CLOEXEC
+    return socket(domain, type | SOCK_CLOEXEC, 0);
+#else
+    int fd = socket(domain, type, 0);
+    if (fd >= 0) setCloexec(fd);
+    return fd;
+#endif
+}
+
+int acceptCloexec(int listenFd) {
+#if defined(__linux__) && defined(SOCK_CLOEXEC)
+    return accept4(listenFd, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+    int fd = accept(listenFd, nullptr, nullptr);
+    if (fd >= 0) setCloexec(fd);
+    return fd;
+#endif
+}
+
 void setNoDelay(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 }
 
 int tcpListen(uint16_t port, std::string& err) {
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socketCloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) {
         err = std::string("socket: ") + strerror(errno);
         return -1;
@@ -66,7 +93,7 @@ int tcpConnect(const std::string& host, uint16_t port, int timeoutMs,
     freeaddrinfo(res);
     a.sin_port = htons(port);
 
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd = socketCloexec(AF_INET, SOCK_STREAM);
     if (fd < 0) {
         err = std::string("socket: ") + strerror(errno);
         return -1;

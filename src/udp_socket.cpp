@@ -27,7 +27,7 @@ UdpSocket::~UdpSocket() {
 }
 
 bool UdpSocket::open(uint16_t port, std::string& err, bool shared) {
-    fd_ = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    fd_ = net::socketCloexec(AF_INET, SOCK_DGRAM);
     if (fd_ < 0) {
         err = std::string("UDP socket: ") + strerror(errno);
         return false;

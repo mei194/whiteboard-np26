@@ -10,6 +10,12 @@
 namespace net {
 
 bool setNonBlocking(int fd);
+
+// socket() and accept() whose descriptor is not inherited by programs we
+// start (close-on-exec). Linux sets that in the same call (SOCK_CLOEXEC,
+// accept4); macOS and other systems without them get a separate fcntl().
+int socketCloexec(int domain, int type);
+int acceptCloexec(int listenFd);
 void setNoDelay(int fd);  // disable Nagle: our messages are small and urgent
 
 // Listening TCP socket on 0.0.0.0:port (port 0 = let the kernel choose).
