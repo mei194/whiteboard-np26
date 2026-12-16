@@ -29,7 +29,29 @@ void setSourceColor(cairo_t* cr, uint32_t rgb, double alpha = 1.0) {
 
 constexpr uint32_t kCanvasBg = 0xFFFFFF;
 constexpr uint32_t kNoteBg = 0xFFF27A;    // the (only) sticky-note yellow
-constexpr uint32_t kNoteBarBg = 0xF4D646;
+
+// Zoom view: the note at 2x, centered on the canvas.
+constexpr double kZoom = 2.0;
+constexpr double kZoomSize = wb::kNoteSize * kZoom;           // 400
+constexpr int kMinViewW = 320;   // smallest canvas view, px (16:9)
+constexpr int kScreenMarginW = 16;   // room left on screen for borders
+constexpr int kScreenMarginH = 80;   // top bar + title bar (not in a Wayland workarea)
+constexpr int kPlacingMs = 1500;     // how long an auto-maximize counts as one
+constexpr int kSnapPx = 40;          // snap when the bars are this thin (together)
+constexpr int kSnapDelayMs = 250;    // ...and the size has settled this long
+constexpr double kZoomX = (wb::kCanvasW - kZoomSize) / 2;     // 440
+constexpr double kZoomY = (wb::kCanvasH - kZoomSize) / 2;     // 160
+
+// Delete button: shown while the pointer is in a note's top-right corner.
+constexpr double kDeleteCorner = 30;  // hover / click area (px)
+constexpr double kDeleteRadius = 10;
+
+bool inZoomPanel(double x, double y) {
+    return x >= kZoomX && x < kZoomX + kZoomSize && y >= kZoomY &&
+           y < kZoomY + kZoomSize;
+}
+
+enum PointerShape { kPtrDefault = 0, kPtrMove, kPtrHand };
 
 // Sets up the pen for a stroke. A layer (screenBg == nullptr) is erased for
 // real (CLEAR operator -> transparent pixels); on screen, a preview of an
@@ -88,23 +110,40 @@ void paintLive(cairo_t* cr, const Live& l, uint32_t screenBg) {
     cairo_restore(cr);
 }
 
-// Arrow pointer + name tag in the user's color.
-void paintCursor(cairo_t* cr, wb::Point p, uint32_t color,
-                 const std::string& name) {
+// Another user's pointer as they see it: with the pen, an arrow in the pen's
+// color; with the eraser, a ring of the eraser's size (times zoom). Plus a
+// name tag in the user's own color, so the users stay easy to tell apart.
+void paintCursor(cairo_t* cr, wb::Point p, uint32_t color, const std::string& name,
+                 const wb::CursorTool& tool, double zoom) {
     cairo_save(cr);
     cairo_translate(cr, std::round(p.x), std::round(p.y));
 
-    static const double arrow[][2] = {{0, 0},   {0, 17},  {4.5, 13},  {7.5, 19.5},
-                                      {10, 18.5}, {7, 12}, {12.5, 12}};
-    cairo_move_to(cr, arrow[0][0], arrow[0][1]);
-    for (auto& a : arrow) cairo_line_to(cr, a[0], a[1]);
-    cairo_close_path(cr);
-    setSourceColor(cr, color);
-    cairo_fill_preserve(cr);
-    cairo_set_source_rgb(cr, 1, 1, 1);
-    cairo_set_line_width(cr, 1.5);
-    cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
-    cairo_stroke(cr);
+    if (tool.tool == wb::Tool::Eraser) {
+        double r = std::max(2.0, tool.width / 2 * zoom);
+        cairo_new_path(cr);  // else the arc joins the last drawn point
+        cairo_arc(cr, 0, 0, r, 0, 2 * G_PI);
+        cairo_set_source_rgba(cr, 1, 1, 1, 0.9);  // halo: visible on dark ink
+        cairo_set_line_width(cr, 3);
+        cairo_stroke_preserve(cr);
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
+        // the tag goes beside the ring rather than under an arrow
+        double off = r * 0.7071;
+        cairo_translate(cr, off - 8, off - 15);
+    } else {
+        static const double arrow[][2] = {{0, 0},     {0, 17}, {4.5, 13}, {7.5, 19.5},
+                                          {10, 18.5}, {7, 12}, {12.5, 12}};
+        cairo_move_to(cr, arrow[0][0], arrow[0][1]);
+        for (auto& a : arrow) cairo_line_to(cr, a[0], a[1]);
+        cairo_close_path(cr);
+        setSourceColor(cr, tool.color);
+        cairo_fill_preserve(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_set_line_width(cr, 1.5);
+        cairo_set_line_join(cr, CAIRO_LINE_JOIN_ROUND);
+        cairo_stroke(cr);
+    }
 
     PangoLayout* layout = pango_cairo_create_layout(cr);
     PangoFontDescription* font = pango_font_description_from_string("Sans Bold 9");
@@ -172,17 +211,19 @@ Board::Board(int fd, const std::string& name, const std::string& room,
 
     window_ = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(window_), ("Whiteboard - room " + room).c_str());
-    gtk_window_set_resizable(GTK_WINDOW(window_), FALSE);
     g_signal_connect(window_, "delete-event", G_CALLBACK(onDelete), this);
+    g_signal_connect(window_, "key-press-event", G_CALLBACK(onKey), this);
 
     GtkWidget* vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_add(GTK_CONTAINER(window_), vbox);
-    gtk_box_pack_start(GTK_BOX(vbox), buildToolbar(), FALSE, FALSE, 0);
+    GtkWidget* toolbar = buildToolbar();
+    gtk_box_pack_start(GTK_BOX(vbox), toolbar, FALSE, FALSE, 0);
 
     area_ = gtk_drawing_area_new();
-    gtk_widget_set_size_request(area_, wb::kCanvasW, wb::kCanvasH);
-    gtk_widget_set_halign(area_, GTK_ALIGN_START);
-    gtk_widget_set_valign(area_, GTK_ALIGN_START);
+    // Opens with the canvas at 1:1 if the screen has room; see the end of
+    // the constructor.
+    gtk_widget_set_hexpand(area_, TRUE);
+    gtk_widget_set_vexpand(area_, TRUE);
     gtk_widget_add_events(area_, GDK_BUTTON_PRESS_MASK |
                                      GDK_BUTTON_RELEASE_MASK |
                                      GDK_POINTER_MOTION_MASK |
@@ -193,7 +234,9 @@ Board::Board(int fd, const std::string& name, const std::string& room,
     g_signal_connect(area_, "button-release-event", G_CALLBACK(onRelease), this);
     g_signal_connect(area_, "leave-notify-event", G_CALLBACK(onLeave), this);
     g_signal_connect(area_, "realize", G_CALLBACK(onRealize), this);
-    gtk_box_pack_start(GTK_BOX(vbox), area_, FALSE, FALSE, 0);
+    g_signal_connect(area_, "size-allocate", G_CALLBACK(onAreaResized), this);
+    g_signal_connect(window_, "window-state-event", G_CALLBACK(onWindowState), this);
+    gtk_box_pack_start(GTK_BOX(vbox), area_, TRUE, TRUE, 0);
 
     link_ = std::make_unique<TcpLink>(
         fd, [this](Msg t, Reader& r) { onMessage(t, r); },
@@ -204,7 +247,115 @@ Board::Board(int fd, const std::string& name, const std::string& room,
     link_->send(Msg::Join, w);
 
     updateStatus();
+    // Initial size: the canvas at 1:1, or scaled down to fit a small screen.
+    int toolbarH = 0;
+    gtk_widget_show_all(toolbar);  // hidden widgets measure 0
+    gtk_widget_get_preferred_height(toolbar, nullptr, &toolbarH);
+    GdkDisplay* dpy = gdk_display_get_default();
+    GdkMonitor* mon = gdk_display_get_primary_monitor(dpy);
+    if (!mon && gdk_display_get_n_monitors(dpy) > 0) mon = gdk_display_get_monitor(dpy, 0);
+    double fit = 1;
+    if (mon) {
+        GdkRectangle wa;
+        gdk_monitor_get_workarea(mon, &wa);  // Wayland: the whole monitor
+        double availW = wa.width - kScreenMarginW;
+        double availH = wa.height - kScreenMarginH - toolbarH;
+        fit = std::min({1.0, availW / wb::kCanvasW, availH / wb::kCanvasH});
+        fit = std::max(fit, double(kMinViewW) / wb::kCanvasW);
+    }
+    keep1x_ = fit >= 1;
+    gtk_widget_set_size_request(area_, int(wb::kCanvasW * fit), int(wb::kCanvasH * fit));
     gtk_widget_show_all(window_);
+    // The window is resizable: keep the size it opened at as its default
+    // (and as the size to return to from an automatic maximize), then let
+    // the canvas area shrink further.
+    int ww, wh;
+    gtk_window_get_size(GTK_WINDOW(window_), &ww, &wh);
+    gtk_window_set_default_size(GTK_WINDOW(window_), ww, wh);
+    gtk_widget_set_size_request(area_, kMinViewW, kMinViewW * wb::kCanvasH / wb::kCanvasW);
+    placing_ = true;
+    placingTimer_ = g_timeout_add(kPlacingMs, [](gpointer p) -> gboolean {
+        auto* self = static_cast<Board*>(p);
+        self->placing_ = false;
+        self->placingTimer_ = 0;
+        return G_SOURCE_REMOVE;
+    }, this);
+}
+
+// GNOME (mutter's auto-maximize) maximizes a new resizable window that is
+// nearly as big as the screen. Undo that once, when the window opens, if
+// the canvas fits at 1:1; a maximize by the user later is left alone.
+gboolean Board::onWindowState(GtkWidget*, GdkEventWindowState* e, gpointer p) {
+    auto* self = static_cast<Board*>(p);
+    if (self->placing_ && self->keep1x_ &&
+        (e->new_window_state & GDK_WINDOW_STATE_MAXIMIZED)) {
+        WBLOG("window: undoing automatic maximize");
+        self->placing_ = false;
+        gtk_window_unmaximize(GTK_WINDOW(self->window_));
+    }
+    return FALSE;
+}
+
+// Snap: when a resize leaves only thin bars beside the canvas, shrink the
+// window to the canvas edge. Done once the size settles and the mouse
+// button is up, so it does not fight an interactive resize.
+void Board::onAreaResized(GtkWidget*, GdkRectangle*, gpointer p) {
+    auto* self = static_cast<Board*>(p);
+    WBLOG("window: canvas area %dx%d", gtk_widget_get_allocated_width(self->area_),
+          gtk_widget_get_allocated_height(self->area_));
+    if (self->snapTimer_) g_source_remove(self->snapTimer_);
+    self->snapTimer_ = g_timeout_add(kSnapDelayMs, &Board::onSnapTimer, self);
+}
+
+gboolean Board::onSnapTimer(gpointer p) {
+    auto* self = static_cast<Board*>(p);
+    GdkWindow* win = gtk_widget_get_window(self->window_);
+    if (!win) { self->snapTimer_ = 0; return G_SOURCE_REMOVE; }
+    GdkModifierType mask = GdkModifierType(0);
+    GdkSeat* seat = gdk_display_get_default_seat(gdk_window_get_display(win));
+    if (GdkDevice* ptr = seat ? gdk_seat_get_pointer(seat) : nullptr)
+        gdk_window_get_device_position(win, ptr, nullptr, nullptr, &mask);
+    if (mask & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK))
+        return G_SOURCE_CONTINUE;  // still resizing: look again later
+    self->snapTimer_ = 0;
+    const int fixed = GDK_WINDOW_STATE_MAXIMIZED | GDK_WINDOW_STATE_FULLSCREEN |
+                      GDK_WINDOW_STATE_TILED;
+    if (gdk_window_get_state(win) & fixed) return G_SOURCE_REMOVE;
+    int aw = gtk_widget_get_allocated_width(self->area_);
+    int ah = gtk_widget_get_allocated_height(self->area_);
+    int dw = 0, dh = 0;  // bar thickness, both sides together
+    if (int64_t(aw) * wb::kCanvasH > int64_t(ah) * wb::kCanvasW)
+        dw = aw - int(std::lround(double(ah) * wb::kCanvasW / wb::kCanvasH));
+    else
+        dh = ah - int(std::lround(double(aw) * wb::kCanvasH / wb::kCanvasW));
+    if ((dw > 0 && dw <= kSnapPx) || (dh > 0 && dh <= kSnapPx)) {
+        int ww, wh;
+        gtk_window_get_size(GTK_WINDOW(self->window_), &ww, &wh);
+        WBLOG("window: snap %dx%d -> %dx%d", ww, wh, ww - dw, wh - dh);
+        gtk_window_resize(GTK_WINDOW(self->window_), ww - dw, wh - dh);
+    }
+    return G_SOURCE_REMOVE;
+}
+
+// ------------------------------------------------------------ view scaling
+// The canvas is always 1280x720 in canvas units; it is drawn scaled to fit
+// the drawing area, centered, keeping the 16:9 aspect ratio. View holds the
+// transform; input handlers map pointer positions back into canvas units.
+Board::View Board::view() const {
+    double w = gtk_widget_get_allocated_width(area_);
+    double h = gtk_widget_get_allocated_height(area_);
+    View v;
+    v.scale = std::min(w / wb::kCanvasW, h / wb::kCanvasH);
+    if (v.scale <= 0) v.scale = 1;
+    v.ox = std::floor((w - wb::kCanvasW * v.scale) / 2);
+    v.oy = std::floor((h - wb::kCanvasH * v.scale) / 2);
+    return v;
+}
+
+void Board::toCanvas(double& x, double& y) const {
+    View v = view();
+    x = (x - v.ox) / v.scale;
+    y = (y - v.oy) / v.scale;
 }
 
 // ---------------------------------------------------------- host migration
@@ -238,6 +389,7 @@ void Board::clearRoom() {
     cairo_paint(cr);
     cairo_destroy(cr);
     dragNote_ = 0;
+    cancelPress();
 }
 
 RoomState Board::exportRoom() const {
@@ -265,6 +417,9 @@ Board::~Board() {
     link_.reset();
     if (window_) gtk_widget_destroy(window_);
     if (base_) cairo_surface_destroy(base_);
+    if (pressTimer_) g_source_remove(pressTimer_);
+    if (snapTimer_) g_source_remove(snapTimer_);
+    if (placingTimer_) g_source_remove(placingTimer_);
 }
 
 // ------------------------------------------------------------------ toolbar
@@ -299,9 +454,10 @@ GtkWidget* Board::buildToolbar() {
         g_signal_connect(b, "toggled",
                          G_CALLBACK(+[](GtkToggleButton* t, gpointer self) {
                              if (!gtk_toggle_button_get_active(t)) return;
-                             static_cast<Board*>(self)->penColor =
-                                 GPOINTER_TO_UINT(
-                                     g_object_get_data(G_OBJECT(t), "rgb"));
+                             auto* b = static_cast<Board*>(self);
+                             b->penColor = GPOINTER_TO_UINT(
+                                 g_object_get_data(G_OBJECT(t), "rgb"));
+                             b->toolChanged();
                          }),
                          this);
         gtk_box_pack_start(GTK_BOX(bar), b, FALSE, FALSE, 0);
@@ -316,6 +472,7 @@ GtkWidget* Board::buildToolbar() {
                          auto* b = static_cast<Board*>(self);
                          b->tool = gtk_toggle_button_get_active(t)
                                        ? wb::Tool::Eraser : wb::Tool::Pen;
+                         b->toolChanged();
                          gtk_widget_queue_draw(b->area_);
                      }),
                      this);
@@ -339,8 +496,10 @@ GtkWidget* Board::buildToolbar() {
                      G_CALLBACK(+[](GtkComboBox* c, gpointer self) {
                          int i = gtk_combo_box_get_active(c);
                          if (i < 0) return;
-                         static_cast<Board*>(self)->penWidth = kPenWidths[i].width;
-                         static_cast<Board*>(self)->eraserWidth = kEraserWidths[i];
+                         auto* b = static_cast<Board*>(self);
+                         b->penWidth = kPenWidths[i].width;
+                         b->eraserWidth = kEraserWidths[i];
+                         b->toolChanged();
                      }),
                      this);
     gtk_box_pack_start(GTK_BOX(bar), gtk_separator_new(GTK_ORIENTATION_VERTICAL),
@@ -348,6 +507,7 @@ GtkWidget* Board::buildToolbar() {
     gtk_box_pack_start(GTK_BOX(bar), width, FALSE, FALSE, 0);
 
     status_ = gtk_label_new("");
+    gtk_label_set_ellipsize(GTK_LABEL(status_), PANGO_ELLIPSIZE_END);  // lets the window narrow
     gtk_label_set_xalign(GTK_LABEL(status_), 1.0f);
     gtk_box_pack_end(GTK_BOX(bar), status_, TRUE, TRUE, 0);
     return bar;
@@ -438,6 +598,7 @@ void Board::onMessage(Msg type, Reader& r) {
         case Msg::NoteAdd: onNoteAdd(r); break;
         case Msg::NoteGrabbed: onNoteGrabbed(r); break;
         case Msg::NoteReleased: onNoteReleased(r); break;
+        case Msg::NoteRemoved: onNoteRemoved(r); break;
         default:
             WBLOG("board: ignoring message %u", unsigned(type));
             return;
@@ -554,6 +715,20 @@ void Board::sendCursorSoon() {
     }
 }
 
+wb::CursorTool Board::myTool() const {
+    wb::CursorTool t;
+    t.tool = tool;
+    t.color = penColor;
+    t.width = tool == wb::Tool::Eraser ? eraserWidth : penWidth;
+    return t;
+}
+
+// A new tool, color or size: a state change, so it is sent (repeated) now
+// rather than with the next pointer movement.
+void Board::toolChanged() {
+    if (udp_ && myCursorOnCanvas_) sendCursorBurst();
+}
+
 void Board::sendCursorNow() {
     if (!udp_) return;
     if (cursorTimer_) {
@@ -566,6 +741,7 @@ void Board::sendCursorNow() {
         w.u32(myId_).u32(udpToken_).u32(++cursorSeq_);
         w.f32(myCursor_.x).f32(myCursor_.y);
         w.u8(chunk ? flags | wb::cursor::kDrawing : flags);
+        wb::writeCursorTool(w, myTool());
         if (chunk) wb::writeLiveChunk(w, *chunk);
         udp_->send(w.bytes());
     };
@@ -618,7 +794,8 @@ void Board::onUdp(const char* data, size_t len) {
             uint32_t seq = r.u32();
             wb::Point p{r.f32(), r.f32()};
             uint8_t flags = r.u8();
-            if (!r.ok() || !wb::finitePoint(p)) return;
+            wb::CursorTool tool;
+            if (!r.ok() || !wb::finitePoint(p) || !wb::readCursorTool(r, tool)) return;
             wb::LiveChunk chunk;
             bool hasChunk = (flags & wb::cursor::kDrawing) != 0;
             if (hasChunk && !wb::readLiveChunk(r, chunk)) return;
@@ -631,6 +808,7 @@ void Board::onUdp(const char* data, size_t len) {
             u.lastHeard = g_get_monotonic_time();
             u.cursor = p;
             u.cursorVisible = (flags & wb::cursor::kOnCanvas) != 0;
+            u.tool = tool;
             if (hasChunk) applyLiveChunk(u, chunk);
             gtk_widget_queue_draw(area_);
             break;
@@ -774,14 +952,122 @@ void Board::createNote() {
     link_->send(Msg::NoteCreate, w);
 }
 
-void Board::updateHoverCursor(double x, double y) {
-    Note* n = dragNote_ ? nullptr : noteAt(x, y);
-    bool bar = dragNote_ || (n && y < n->pos.y + wb::kNoteBar);
-    if (bar == hoverBar_) return;
-    hoverBar_ = bar;
+void Board::deleteNote(uint32_t id) {
+    if (!welcomed_ || migrating_) return;
+    Writer w;
+    w.u32(id);
+    link_->send(Msg::NoteDelete, w);  // removed when NoteRemoved comes back
+}
+
+void Board::onNoteRemoved(Reader& r) {
+    uint32_t id = r.u32();
+    r.u32();  // deleted by
+    if (!r.ok()) return link_->fail("malformed NoteRemoved");
+    auto it = std::find_if(notes_.begin(), notes_.end(),
+                           [id](const auto& n) { return n->id == id; });
+    if (it == notes_.end()) return;
+    notes_.erase(it);
+    // Everything that belonged to it goes too.
+    auto onIt = [id](const wb::Stroke& s) { return s.target == id; };
+    strokes_.erase(std::remove_if(strokes_.begin(), strokes_.end(), onIt), strokes_.end());
+    for (auto p = pending_.begin(); p != pending_.end();)
+        p = p->second.target == id ? pending_.erase(p) : std::next(p);
+    for (auto& [uid, u] : users_)
+        for (auto l = u.live.begin(); l != u.live.end();)
+            l = l->second.target == id ? u.live.erase(l) : std::next(l);
+    if (drawing_ && current_.target == id) {  // I was drawing on it
+        drawing_ = false;
+        current_ = wb::Stroke{};
+        sendCursorBurst();
+    }
+    if (dragNote_ == id) dragNote_ = 0;
+    if (pressNote_ == id) cancelPress();
+    if (hoverDelete_ == id) hoverDelete_ = 0;
+    if (zoomNote_ == id) zoomNote_ = 0;
+    gtk_widget_queue_draw(area_);
+}
+
+void Board::startDrag(Note& n, double x, double y) {
+    dragNote_ = n.id;
+    dragOff_ = {float(x) - n.pos.x, float(y) - n.pos.y};
+    Writer w;
+    w.u32(n.id).f32(dragOff_.x).f32(dragOff_.y);
+    link_->send(Msg::NoteGrab, w);
+    raiseNote(n.id);
+    gtk_widget_queue_draw(area_);
+}
+
+void Board::endDrag(double x, double y) {
+    if (!dragNote_) return;
+    if (!migrating_ && link_) {
+        // Final cursor over TCP: the host computes the exact final position.
+        wb::Point c = clampToCanvas(x, y);
+        Writer w;
+        w.u32(dragNote_).f32(c.x).f32(c.y);
+        link_->send(Msg::NoteRelease, w);
+    }
+    dragNote_ = 0;
+}
+
+Board::Note* Board::zoomed() { return zoomNote_ ? findNote(zoomNote_) : nullptr; }
+
+void Board::openZoom(uint32_t id) {
+    if (!findNote(id)) return;
+    zoomNote_ = id;
+    hoverDelete_ = 0;
+    gtk_widget_queue_draw(area_);
+}
+
+void Board::closeZoom() {
+    if (drawing_) return;  // finish the stroke first
+    zoomNote_ = 0;
+    gtk_widget_queue_draw(area_);
+}
+
+wb::Point Board::canvasPointer(double x, double y) {
+    Note* z = zoomed();
+    if (z && inZoomPanel(x, y))
+        return clampToCanvas(z->pos.x + (x - kZoomX) / kZoom,
+                             z->pos.y + (y - kZoomY) / kZoom);
+    return clampToCanvas(x, y);
+}
+
+gboolean Board::onKey(GtkWidget*, GdkEventKey* e, gpointer p) {
+    auto* self = static_cast<Board*>(p);
+    if (e->keyval == GDK_KEY_Escape && self->zoomNote_) {
+        self->closeZoom();
+        return TRUE;
+    }
+    return FALSE;  // let the toolbar handle other keys
+}
+
+// Mouse cursor shape + which note shows its delete button.
+void Board::updateHover(double x, double y) {
+    uint32_t del = 0;
+    int shape = kPtrDefault;
+    if (zoomed()) {
+        shape = kPtrDefault;
+    } else if (dragNote_) {
+        shape = kPtrMove;
+    } else if (Note* n = noteAt(x, y)) {
+        if (x >= n->pos.x + wb::kNoteSize - kDeleteCorner &&
+            y < n->pos.y + kDeleteCorner) {
+            del = n->id;
+            shape = kPtrHand;
+        } else {
+            shape = kPtrMove;
+        }
+    }
+    if (del != hoverDelete_) {
+        hoverDelete_ = del;
+        gtk_widget_queue_draw(area_);
+    }
+    if (shape == pointerShape_) return;
+    pointerShape_ = shape;
     GdkWindow* win = gtk_widget_get_window(area_);
-    GdkCursor* c = bar ? gdk_cursor_new_from_name(gdk_window_get_display(win), "move")
-                       : nullptr;
+    const char* name = shape == kPtrMove ? "move" : shape == kPtrHand ? "pointer" : nullptr;
+    GdkCursor* c = name ? gdk_cursor_new_from_name(gdk_window_get_display(win), name)
+                        : nullptr;
     gdk_window_set_cursor(win, c);
     if (c) g_object_unref(c);
 }
@@ -790,9 +1076,7 @@ void Board::updateHoverCursor(double x, double y) {
 void Board::commitToNote(const wb::Stroke& s) {
     Note* n = findNote(s.target);
     if (!n) return;
-    cairo_t* cr = cairo_create(n->layer);
-    cairo_rectangle(cr, 0, wb::kNoteBar, wb::kNoteSize, wb::kNoteSize - wb::kNoteBar);
-    cairo_clip(cr);               // strokes stay below the drag bar
+    cairo_t* cr = cairo_create(n->layer);  // the layer is exactly the note
     paintStroke(cr, s, nullptr);  // eraser clears -> the yellow shows again
     cairo_destroy(cr);
 }
@@ -803,28 +1087,54 @@ void Board::commitToBase(const wb::Stroke& s) {
     cairo_destroy(cr);
 }
 
-gboolean Board::onDraw(GtkWidget*, cairo_t* cr, gpointer p) {
-    auto* self = static_cast<Board*>(p);
+// Everything on the canvas: background, strokes, notes, remote cursors.
+void Board::paintScene(cairo_t* cr) {
     setSourceColor(cr, kCanvasBg);
     cairo_paint(cr);
-    cairo_set_source_surface(cr, self->base_, 0, 0);
+    cairo_set_source_surface(cr, base_, 0, 0);
     cairo_paint(cr);
     // Canvas strokes in flight, below the notes.
-    self->paintTargetOverlays(cr, 0, kCanvasBg);
+    paintTargetOverlays(cr, 0, kCanvasBg);
     // Notes, bottom to top, each with its own strokes in flight.
-    for (auto& n : self->notes_) self->paintNote(cr, *n);
-    // Eraser size ring under our own pointer.
-    if (self->tool == wb::Tool::Eraser && self->myCursorOnCanvas_) {
-        cairo_arc(cr, self->myCursor_.x, self->myCursor_.y,
-                  self->eraserWidth / 2, 0, 2 * G_PI);
+    for (auto& n : notes_) paintNote(cr, *n);
+    // Remote cursors.
+    for (auto& [id, u] : users_)
+        if (id != myId_ && u.cursorVisible) paintCursor(cr, u.cursor, u.color, u.name, u.tool, 1);
+}
+
+gboolean Board::onDraw(GtkWidget*, cairo_t* cr, gpointer p) {
+    auto* self = static_cast<Board*>(p);
+    // Letterbox around the canvas, then work in canvas units.
+    cairo_set_source_rgb(cr, 0.80, 0.80, 0.80);
+    cairo_paint(cr);
+    View v = self->view();
+    cairo_save(cr);
+    cairo_translate(cr, v.ox, v.oy);
+    cairo_scale(cr, v.scale, v.scale);
+    cairo_rectangle(cr, 0, 0, wb::kCanvasW, wb::kCanvasH);
+    cairo_clip(cr);
+    self->paintScene(cr);
+    cairo_restore(cr);
+    Note* z = self->zoomed();
+    if (z) {  // dim the whole working area, bars included (not the toolbar)
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.45);
+        cairo_paint(cr);
+    }
+    cairo_translate(cr, v.ox, v.oy);
+    cairo_scale(cr, v.scale, v.scale);
+    double ring = self->eraserWidth / 2;  // eraser size ring, screen px
+    if (z) {
+        self->paintZoom(cr, *z);
+        if (inZoomPanel(self->screenPtr_.x, self->screenPtr_.y)) ring *= kZoom;
+        else ring = 0;
+    }
+    if (self->tool == wb::Tool::Eraser && self->screenPtrIn_ && ring > 0) {
+        cairo_new_path(cr);
+        cairo_arc(cr, self->screenPtr_.x, self->screenPtr_.y, ring, 0, 2 * G_PI);
         cairo_set_source_rgba(cr, 0, 0, 0, 0.55);
-        cairo_set_line_width(cr, 1);
+        cairo_set_line_width(cr, 1 / v.scale);  // 1 screen pixel
         cairo_stroke(cr);
     }
-    // Remote cursors on top of everything.
-    for (auto& [id, u] : self->users_)
-        if (id != self->myId_ && u.cursorVisible)
-            paintCursor(cr, u.cursor, u.color, u.name);
     return FALSE;
 }
 
@@ -839,26 +1149,35 @@ void Board::paintTargetOverlays(cairo_t* cr, uint32_t target, uint32_t bg) {
             if (l.target == target) paintLive(cr, l, bg);
 }
 
+// A note's committed strokes as vectors (sharp at any zoom). The eraser
+// needs a layer to clear, so they are composed in a temporary group.
+void Board::paintNoteStrokes(cairo_t* cr, uint32_t noteId) {
+    cairo_push_group(cr);
+    for (const wb::Stroke& s : strokes_)
+        if (s.target == noteId) paintStroke(cr, s, nullptr);
+    cairo_pop_group_to_source(cr);
+    cairo_paint(cr);
+}
+
 void Board::paintNote(cairo_t* cr, const Note& n) {
-    const double S = wb::kNoteSize, B = wb::kNoteBar;
+    const double S = wb::kNoteSize;
     cairo_save(cr);
     cairo_translate(cr, std::round(n.pos.x), std::round(n.pos.y));
-    // shadow
+    // shadow + paper
     cairo_set_source_rgba(cr, 0, 0, 0, 0.16);
     cairo_rectangle(cr, 3, 4, S, S);
     cairo_fill(cr);
-    // paper + drag bar with a grip
     setSourceColor(cr, kNoteBg);
     cairo_rectangle(cr, 0, 0, S, S);
     cairo_fill(cr);
-    setSourceColor(cr, kNoteBarBg);
-    cairo_rectangle(cr, 0, 0, S, B);
-    cairo_fill(cr);
-    cairo_set_source_rgba(cr, 0, 0, 0, 0.28);
-    for (int i = -1; i <= 1; ++i) {
-        cairo_rectangle(cr, S / 2 - 14, B / 2 + i * 4 - 0.5, 28, 1);
-    }
-    cairo_fill(cr);
+    // contents
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, 0, S, S);
+    cairo_clip(cr);
+    cairo_set_source_surface(cr, n.layer, 0, 0);
+    cairo_paint(cr);
+    paintTargetOverlays(cr, n.id, kNoteBg);
+    cairo_restore(cr);
     // outline in the color of whoever is dragging it
     if (!n.grabbers.empty()) {
         auto u = users_.find(n.grabbers.front());
@@ -867,16 +1186,77 @@ void Board::paintNote(cairo_t* cr, const Note& n) {
         cairo_rectangle(cr, 1, 1, S - 2, S - 2);
         cairo_stroke(cr);
     }
-    // contents
-    cairo_rectangle(cr, 0, B, S, S - B);
-    cairo_clip(cr);
-    cairo_set_source_surface(cr, n.layer, 0, 0);
-    cairo_paint(cr);
-    paintTargetOverlays(cr, n.id, kNoteBg);
+    // delete button, only while the pointer is in this corner
+    if (n.id == hoverDelete_) {
+        double cx = S - kDeleteCorner / 2, cy = kDeleteCorner / 2, r = kDeleteRadius;
+        cairo_arc(cr, cx, cy, r, 0, 2 * G_PI);
+        cairo_set_source_rgb(cr, 0.85, 0.2, 0.2);
+        cairo_fill(cr);
+        cairo_set_source_rgb(cr, 1, 1, 1);
+        cairo_set_line_width(cr, 2);
+        cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+        double d = r * 0.42;
+        cairo_move_to(cr, cx - d, cy - d);
+        cairo_line_to(cr, cx + d, cy + d);
+        cairo_move_to(cr, cx + d, cy - d);
+        cairo_line_to(cr, cx - d, cy + d);
+        cairo_stroke(cr);
+    }
     cairo_restore(cr);
 }
 
+// The 2x view: the canvas is dimmed and the note is drawn large in the
+// middle. Other users working on this note show up in it as well.
+void Board::paintZoom(cairo_t* cr, const Note& n) {
+    const double S = wb::kNoteSize;
+
+    cairo_save(cr);
+    cairo_translate(cr, kZoomX, kZoomY);
+    cairo_set_source_rgba(cr, 0, 0, 0, 0.3);
+    cairo_rectangle(cr, 6, 8, kZoomSize, kZoomSize);
+    cairo_fill(cr);
+    cairo_scale(cr, kZoom, kZoom);
+    setSourceColor(cr, kNoteBg);
+    cairo_rectangle(cr, 0, 0, S, S);
+    cairo_fill_preserve(cr);
+    cairo_clip(cr);
+    paintNoteStrokes(cr, n.id);
+    paintTargetOverlays(cr, n.id, kNoteBg);
+    cairo_restore(cr);
+
+    // remote cursors that are over this note
+    for (auto& [id, u] : users_) {
+        if (id == myId_ || !u.cursorVisible) continue;
+        double lx = u.cursor.x - n.pos.x, ly = u.cursor.y - n.pos.y;
+        if (lx < 0 || ly < 0 || lx >= S || ly >= S) continue;
+        paintCursor(cr, {float(kZoomX + lx * kZoom), float(kZoomY + ly * kZoom)},
+                    u.color, u.name, u.tool, kZoom);
+    }
+
+}
+
 // -------------------------------------------------------------------- input
+// A press on a note that may still become a double-click (see onPress).
+void Board::cancelPress() {
+    pressNote_ = 0;
+    if (pressTimer_) g_source_remove(pressTimer_);
+    pressTimer_ = 0;
+}
+
+void Board::beginPressDrag() {
+    Note* n = findNote(pressNote_);
+    wb::Point at = pressAt_;
+    cancelPress();
+    if (n && !dragNote_ && !drawing_ && !zoomNote_) startDrag(*n, at.x, at.y);
+}
+
+gboolean Board::onPressHeld(gpointer p) {
+    auto* self = static_cast<Board*>(p);
+    self->pressTimer_ = 0;  // this source ends now
+    self->beginPressDrag();
+    return G_SOURCE_REMOVE;
+}
+
 void Board::onRealize(GtkWidget* w, gpointer) {
     // Deliver every motion event instead of one per frame: smoother strokes.
     gdk_window_set_event_compression(gtk_widget_get_window(w), FALSE);
@@ -900,43 +1280,84 @@ void Board::sendCursorBurst() {
     for (int i = 0; i < kStateRepeats; ++i) sendCursorNow();
 }
 
-gboolean Board::onPress(GtkWidget*, GdkEventButton* e, gpointer p) {
+gboolean Board::onPress(GtkWidget*, GdkEventButton* ev, gpointer p) {
     auto* self = static_cast<Board*>(p);
-    if (e->button != 1 || e->type != GDK_BUTTON_PRESS || !self->welcomed_ ||
-        self->migrating_ || self->drawing_ || self->dragNote_)
-        return TRUE;
-    Note* hit = self->noteAt(e->x, e->y);
-    if (hit && e->y < hit->pos.y + wb::kNoteBar) {
-        // Drag bar: grab the note.
-        self->dragNote_ = hit->id;
-        self->dragOff_ = {float(e->x) - hit->pos.x, float(e->y) - hit->pos.y};
-        Writer w;
-        w.u32(hit->id).f32(self->dragOff_.x).f32(self->dragOff_.y);
-        self->link_->send(Msg::NoteGrab, w);
-        self->raiseNote(hit->id);
-        self->setMyCursor(e->x, e->y, insideCanvas(e->x, e->y));
-        gtk_widget_queue_draw(self->area_);
+    GdkEventButton local = *ev;  // in canvas units from here on
+    self->toCanvas(local.x, local.y);
+    GdkEventButton* e = &local;
+    if (e->button != 1 || !self->welcomed_ || self->migrating_) return TRUE;
+
+    // Double-click on a note opens the 2x view. (GTK sends press, release,
+    // press, 2-press.) A press alone does not grab the note - only moving
+    // past the drag threshold does - so the clicks send nothing and change
+    // nothing on screen before the view opens.
+    if (e->type == GDK_2BUTTON_PRESS) {
+        uint32_t id = self->pressNote_ ? self->pressNote_ : self->dragNote_;
+        self->cancelPress();
+        if (id && !self->zoomNote_) {
+            self->endDrag(e->x, e->y);  // in case the 2nd press already moved
+            self->openZoom(id);
+        }
         return TRUE;
     }
-    self->drawing_ = true;
-    self->current_ = wb::Stroke{};
-    self->current_.author = self->myId_;
-    self->current_.seq = self->nextSeq_++;
-    self->current_.target = hit ? hit->id : 0;  // on a note: a note stroke
-    self->current_.tool = self->tool;
-    self->current_.color = self->penColor;
-    self->current_.width =
-        self->tool == wb::Tool::Eraser ? self->eraserWidth : self->penWidth;
-    self->liveSentUpTo_ = 0;
-    self->liveHistory_.clear();
-    self->addPoint(e->x, e->y, true);
-    self->setMyCursor(e->x, e->y, insideCanvas(e->x, e->y));
+    if (e->type != GDK_BUTTON_PRESS || self->drawing_ || self->dragNote_) return TRUE;
+
+    if (Note* z = self->zoomed()) {
+        // Zoom view: draw on the note; a click outside closes the view.
+        if (inZoomPanel(e->x, e->y)) self->startStroke(z->id, e->x, e->y);
+        else self->closeZoom();
+        return TRUE;
+    }
+    Note* hit = self->noteAt(e->x, e->y);
+    if (hit && hit->id == self->hoverDelete_) {
+        self->deleteNote(hit->id);
+    } else if (hit) {
+        // Anywhere on the note. The drag starts once the pointer moves, or
+        // once the button is held past the double-click time.
+        self->cancelPress();
+        self->pressNote_ = hit->id;
+        self->pressAt_ = {float(e->x), float(e->y)};
+        int ms = 400;
+        g_object_get(gtk_settings_get_default(), "gtk-double-click-time", &ms, nullptr);
+        self->pressTimer_ = g_timeout_add(ms, &Board::onPressHeld, self);
+    } else {
+        self->startStroke(0, e->x, e->y);   // the canvas
+    }
+    wb::Point c = self->canvasPointer(e->x, e->y);
+    self->setMyCursor(c.x, c.y, insideCanvas(e->x, e->y));
     return TRUE;
 }
 
-gboolean Board::onMotion(GtkWidget*, GdkEventMotion* e, gpointer p) {
+void Board::startStroke(uint32_t target, double x, double y) {
+    drawing_ = true;
+    current_ = wb::Stroke{};
+    current_.author = myId_;
+    current_.seq = nextSeq_++;
+    current_.target = target;
+    current_.tool = tool;
+    current_.color = penColor;
+    current_.width = tool == wb::Tool::Eraser ? eraserWidth : penWidth;
+    liveSentUpTo_ = 0;
+    liveHistory_.clear();
+    addPoint(x, y, true);
+    wb::Point c = canvasPointer(x, y);
+    setMyCursor(c.x, c.y, insideCanvas(x, y));
+}
+
+gboolean Board::onMotion(GtkWidget*, GdkEventMotion* ev, gpointer p) {
     auto* self = static_cast<Board*>(p);
+    GdkEventMotion local = *ev;
+    self->toCanvas(local.x, local.y);
+    GdkEventMotion* e = &local;
+    self->screenPtr_ = {float(e->x), float(e->y)};
+    self->screenPtrIn_ = insideCanvas(e->x, e->y);
     if (self->drawing_) self->addPoint(e->x, e->y, false);
+    if (self->pressNote_ && (e->state & GDK_BUTTON1_MASK) &&
+        gtk_drag_check_threshold(self->area_, int(self->pressAt_.x),
+                                 int(self->pressAt_.y), int(e->x), int(e->y))) {
+        // Moved far enough: now it is a drag, grabbed where it was pressed.
+        self->beginPressDrag();
+    }
     if (self->dragNote_) {
         Note* n = self->findNote(self->dragNote_);
         if (n && self->predicting(*n)) {
@@ -945,50 +1366,64 @@ gboolean Board::onMotion(GtkWidget*, GdkEventMotion* e, gpointer p) {
             gtk_widget_queue_draw(self->area_);
         }
     }
-    self->updateHoverCursor(e->x, e->y);
-    // The host moves the note from these same cursor packets.
-    self->setMyCursor(e->x, e->y, insideCanvas(e->x, e->y));
+    self->updateHover(e->x, e->y);
+    if (self->zoomNote_ && self->tool == wb::Tool::Eraser)
+        gtk_widget_queue_draw(self->area_);  // eraser ring in the zoom view
+    // The host moves dragged notes from these same cursor packets.
+    wb::Point c = self->canvasPointer(e->x, e->y);
+    self->setMyCursor(c.x, c.y, insideCanvas(e->x, e->y));
     return TRUE;
 }
 
-gboolean Board::onLeave(GtkWidget*, GdkEventCrossing* e, gpointer p) {
+gboolean Board::onLeave(GtkWidget*, GdkEventCrossing* ev, gpointer p) {
     auto* self = static_cast<Board*>(p);
+    GdkEventCrossing local = *ev;
+    self->toCanvas(local.x, local.y);
+    GdkEventCrossing* e = &local;
     // While a button is held GTK keeps sending motion (implicit grab), and
     // onMotion decides visibility from the coordinates.
-    if (!self->drawing_ && !self->dragNote_) self->setMyCursor(e->x, e->y, false);
+    if (!self->drawing_ && !self->dragNote_) {
+        self->screenPtrIn_ = false;
+        self->hoverDelete_ = 0;
+        gtk_widget_queue_draw(self->area_);
+        self->setMyCursor(e->x, e->y, false);
+    }
     return FALSE;
 }
 
-gboolean Board::onRelease(GtkWidget*, GdkEventButton* e, gpointer p) {
+gboolean Board::onRelease(GtkWidget*, GdkEventButton* ev, gpointer p) {
     auto* self = static_cast<Board*>(p);
-    if (e->button == 1 && self->drawing_) {
+    GdkEventButton local = *ev;
+    self->toCanvas(local.x, local.y);
+    GdkEventButton* e = &local;
+    if (e->button != 1) return TRUE;
+    self->cancelPress();  // a click without movement: nothing happens
+    if (self->drawing_) {
         self->addPoint(e->x, e->y, false);
         self->finishStroke();
     }
-    if (e->button == 1 && self->dragNote_ && !self->migrating_) {
-        // Final cursor over TCP: the host computes the exact final position.
-        wb::Point c = clampToCanvas(e->x, e->y);
-        Writer w;
-        w.u32(self->dragNote_).f32(c.x).f32(c.y);
-        self->link_->send(Msg::NoteRelease, w);
-        self->dragNote_ = 0;
-        self->updateHoverCursor(e->x, e->y);
+    if (self->dragNote_) {
+        self->endDrag(e->x, e->y);
+        self->updateHover(e->x, e->y);
     }
     return TRUE;
 }
 
+// x, y: widget coordinates of the pointer.
 void Board::addPoint(double x, double y, bool force) {
-    wb::Point pt = clampToCanvas(x, y);
-    if (current_.target != 0) {  // on a note: note-local coordinates
-        Note* n = findNote(current_.target);
-        if (!n) return;
-        pt = {std::clamp(pt.x - n->pos.x, 0.0f, wb::kNoteSize),
-              std::clamp(pt.y - n->pos.y, 0.0f, wb::kNoteSize)};
+    wb::Point pt;
+    if (current_.target == 0) {
+        pt = clampToCanvas(x, y);
+    } else {
+        // Note strokes are drawn in the zoom view: undo the 2x scale.
+        pt = {float(std::clamp((x - kZoomX) / kZoom, 0.0, double(wb::kNoteSize))),
+              float(std::clamp((y - kZoomY) / kZoom, 0.0, double(wb::kNoteSize)))};
     }
     auto& pts = current_.pts;
     if (!force && !pts.empty()) {
         float dx = pt.x - pts.back().x, dy = pt.y - pts.back().y;
-        if (dx * dx + dy * dy < 1.0f) return;  // skip sub-pixel jitter
+        float minStep = current_.target ? 0.5f : 1.0f;  // finer in the zoom view
+        if (dx * dx + dy * dy < minStep * minStep) return;  // skip jitter
     }
     if (pts.size() >= wb::kMaxStrokePoints) return;
     pts.push_back(pt);

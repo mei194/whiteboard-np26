@@ -13,11 +13,22 @@ Features:
 - every user's cursor is shown live on every screen
 - strokes appear on other screens *while* they are being drawn (UDP), then
   are replaced by the exact stroke (TCP) when the pen lifts
-- yellow sticky notes: draw on them, drag them by their top bar; when several
-  users drag the same note it follows the midpoint of their cursors
+- yellow sticky notes: drag them from anywhere, double-click to draw on them
+  in a 2x view, delete them with the button in their top-right corner; when
+  several users drag the same note it follows the midpoint of their cursors
 - if the host leaves, the earliest-joined user takes over the room
 
-Fixed 1280x720 canvas; no zoom, pan or text, by design.
+Fixed 1280x720 canvas; no zoom, pan or text, by design. The window is
+resizable: the canvas is drawn scaled to fit it (same 16:9 aspect ratio,
+grey bars fill the rest), and pointer positions are mapped back into
+canvas units, so all coordinates on the wire stay in the 1280x720 space.
+- It opens with the canvas at 1:1, or scaled down to fit a smaller screen.
+  GNOME automatically maximizes a new window that nearly fills the screen;
+  the board undoes that once, when it opens, if the 1:1 size fits.
+- After a resize (once the mouse button is up), if the bars beside the
+  canvas are 40 px or thinner in total, the window snaps to the canvas edge.
+- In the 2x note view the shade covers the whole drawing area, bars
+  included; the toolbar stays undimmed and usable.
 
 ---
 
@@ -106,7 +117,7 @@ There is no separate server program. The user who creates a room runs the
 | cursor positions | UDP | latency matters; a lost position is replaced by the next one |
 | stroke preview while drawing | UDP | latency matters; only a preview |
 | **finished stroke** | **TCP** | the true stroke; replaces the preview |
-| note create / grab / release | TCP | state changes, must arrive |
+| note create / grab / release / delete | TCP | state changes, must arrive |
 | note position while dragged | UDP | latency matters |
 | note position after release | TCP | corrects anything UDP lost |
 | host handover | TCP | must arrive |
@@ -175,6 +186,7 @@ Datagrams with a wrong magic are dropped.
 | 3 | `NoteCreate` | `f32 x`, `f32 y` (top-left corner) |
 | 4 | `NoteGrab` | `u32 note`, `f32 offX`, `f32 offY` (cursor − note position) |
 | 5 | `NoteRelease` | `u32 note`, `f32 cursorX`, `f32 cursorY` (final cursor) |
+| 6 | `NoteDelete` | `u32 note` |
 
 - `seq` is a per-user stroke counter; `(author, seq)` identifies a stroke.
 - `target` 0 = canvas, otherwise a note id.
@@ -196,21 +208,32 @@ Datagrams with a wrong magic are dropped.
 | 71 | `NoteGrabbed` | `u32 note`, `u32 user` (the note is raised to the top) |
 | 72 | `NoteReleased` | `u32 note`, `u32 user`, `u32 moveSeq`, `f32 x`, `f32 y` (authoritative position) |
 | 73 | `HostLeaving` | `u32 successorId` (the connection is closed afterwards) |
+| 74 | `NoteRemoved` | `u32 note`, `u32 user` (the note and all its strokes are gone) |
 
 ### 3.5 UDP messages
 
 | Type | Name | Direction | Payload |
 |---|---|---|---|
 | 1 | `Hello` | client → host | `u32 id`, `u32 token`, `u32 stamp` |
-| 2 | `Cursor` | client → host | `u32 id`, `u32 token`, `u32 seq`, `f32 x`, `f32 y`, `u8 flags` [, `LiveChunk`] |
+| 2 | `Cursor` | client → host | `u32 id`, `u32 token`, `u32 seq`, `f32 x`, `f32 y`, `u8 flags`, `CursorTool` [, `LiveChunk`] |
 | 10 | `DiscoverQuery` | client → broadcast :47800 | `u32 nonce`, `str room` (empty = any room) |
 | 64 | `HelloAck` | host → client | `u32 stamp` (echoed) |
-| 65 | `CursorRelay` | host → client | `u32 id`, `u32 seq`, `f32 x`, `f32 y`, `u8 flags` [, `LiveChunk`] |
+| 65 | `CursorRelay` | host → client | `u32 id`, `u32 seq`, `f32 x`, `f32 y`, `u8 flags`, `CursorTool` [, `LiveChunk`] |
 | 66 | `DiscoverReply` | host → asker (unicast) | `u32 nonce`, `u32 instance`, `str room`, `str hostName`, `u16 tcpPort`, `u16 users` |
 | 67 | `NoteMove` | host → client | `u32 note`, `u32 moveSeq`, `f32 x`, `f32 y` |
 
 Cursor `flags`: bit 0 = pointer is on the canvas (otherwise the cursor is
 hidden), bit 1 = pen is down (a `LiveChunk` follows).
+
+`CursorTool` (the sender's selected tool, so others can draw its cursor):
+
+```
+u8  tool           0 = pen, 1 = eraser
+u32 color          pen color, 0xRRGGBB
+f32 width          pen or eraser width, canvas units (0.5..128)
+```
+
+The host drops a packet with an unknown tool or a width out of range.
 
 `LiveChunk` (part of a stroke in progress):
 
@@ -285,11 +308,18 @@ client                                   host
   packets/s. When the rate limit holds a position back, the latest one is
   still sent at the end of the interval.
 - The host relays each packet immediately to the other members.
-- Receivers draw an arrow and a name tag in the user's colour.
+- Receivers draw the sender's tool, from the packet's `CursorTool`:
+  - pen: an arrow in the selected pen colour;
+  - eraser: a ring of the eraser's size, like the user sees themselves
+    (twice as big in the 2x note view).
+
+  The name tag next to it is always in the user's colour, so users stay
+  easy to tell apart.
+- Changing tool, colour or size is a state change (see below).
 
 Robustness against loss:
 
-- A state change (pointer left the canvas, pen lifted), unlike a position,
+- A state change (pointer left the canvas, pen lifted, tool changed), unlike a position,
   is not replaced by the next packet. It is therefore sent 3 times.
 - Every client re-sends its current cursor state once per second.
 - A cursor that has been silent for 3.5 s is hidden.
@@ -327,10 +357,32 @@ pen stroke.
 
 ### 4.7 Sticky notes
 
-- Notes are 200×200, yellow, with a 24 px drag bar.
-- Pressing on the bar drags the note; pressing on the body draws on it
-  (`target = note id`, note-local coordinates, clipped to the body).
-- Notes are drawn above canvas strokes.
+- Notes are 200×200 and yellow, and are drawn above canvas strokes.
+- **Pressing anywhere** on a note drags it. A note cannot be drawn on in the
+  normal view. The press only becomes a grab (`NoteGrab`) once the pointer
+  moves past GTK's drag threshold, or once the button has been held longer
+  than the double-click time. A plain click sends nothing.
+- **Double-click** opens a local **2x view**: the canvas is dimmed and the note
+  is shown at 400×400 in the middle. Only there can you draw on the note
+  (`target = note id`). Pointer positions are divided by 2 into note-local
+  coordinates (0..200), so line widths are in note units and look twice as
+  thick in the view. The toolbar keeps working. A click outside the note or
+  Esc closes the view.
+  - The view is purely local: it sends no messages.
+  - While you are in it, your cursor packets carry the matching point on the
+    real note, so the others see you working on that note.
+  - Users whose cursors are over the zoomed note are shown in the view too.
+  - Neither click of the double-click grabs the note (see above). If they
+    did, the grab/release round trip would raise the note and redraw its
+    outline in the grabber's colour just as the view opens, and the echoes
+    from the host would redraw it again under the shade, which shows as a
+    flicker.
+- **Deleting.** Hovering the note's top-right corner (30×30 px) shows a
+  delete button; this is local, nobody else sees it. Clicking it sends
+  `NoteDelete`. The host removes the note and its strokes, including from
+  the snapshot for late joiners, and broadcasts `NoteRemoved`. Clients drop
+  the note, its strokes, previews and any drag or zoom view of it. Anyone may
+  delete any note.
 
 **Dragging.**
 
@@ -423,7 +475,9 @@ tests/step3_test.sh       # UDP cursors, forged packet rejected, 50 % loss
 tests/step4_test.sh       # live preview, exact stroke under 80 % loss
 tests/eraser_test.sh      # eraser preview, order, snapshot
 tests/discovery_test.sh   # create/join by code, 2 rooms on 1 machine, lobby UI
-tests/notes_test.sh       # notes: draw, drag, erase, midpoint, snapshot
+tests/notes_test.sh       # notes: delete button, 2x view, drag, midpoint, delete, snapshot
+tests/resize_test.sh      # scaled window: letterbox, input mapping, zoom shade, snapping
+tests/cursor_test.sh      # remote cursor: pen color arrow, eraser ring
 tests/migration_test.sh   # host leaves twice, then the room closes
 ```
 

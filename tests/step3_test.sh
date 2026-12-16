@@ -30,28 +30,29 @@ pixel() {  # display x y (canvas coords) -> hex color on that display
 BOBCOLOR="#3CB44B"   # user #2 color
 
 run_bob ""
-# 1. move bob's pointer: alice must show bob's arrow at that point
+# 1. move bob's pointer: alice must show bob's cursor there (sampled on its
+#    name tag, which is in the user color; the arrow has the pen color)
 DISPLAY=:92 xdotool mousemove 300 $((200+TB)); sleep 0.3
-check "cursor shown at (300,200)" "$(pixel 91 302 208)" "$BOBCOLOR"
+check "cursor shown at (300,200)" "$(pixel 91 314 227)" "$BOBCOLOR"
 DISPLAY=:92 xdotool mousemove 800 $((500+TB)); sleep 0.3
-check "cursor moved to (800,500)"  "$(pixel 91 802 508)" "$BOBCOLOR"
-check "old position cleared"       "$(pixel 91 302 208)" "#FFFFFF"
+check "cursor moved to (800,500)"  "$(pixel 91 814 527)" "$BOBCOLOR"
+check "old position cleared"       "$(pixel 91 314 227)" "#FFFFFF"
 DISPLAY=:91 import -window root "$OUT/alice_cursor.png"
 
 # 2. bob's pointer leaves the canvas (onto the toolbar): cursor disappears
 DISPLAY=:92 xdotool mousemove 800 10; sleep 0.3
-check "cursor hidden after leave"  "$(pixel 91 802 508)" "#FFFFFF"
+check "cursor hidden after leave"  "$(pixel 91 814 527)" "#FFFFFF"
 
 # 3. spoofed packet: right id (2), wrong token -> host must drop it
 python3 - "$UDP" <<'PY'
 import socket,struct,sys
 s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM)
-pkt=struct.pack("!IBIIIffB",0x57425244,2,2,12345,999999,100.0,100.0,1)
+pkt=struct.pack("!IBIIIffBBIf",0x57425244,2,2,12345,999999,100.0,100.0,1,0,0x202020,3.0)
 s.sendto(pkt,("127.0.0.1",int(sys.argv[1])))
 PY
 sleep 0.3
 check "spoofed packet dropped"     "$(grep -c "dropped UDP" "$OUT/alice.log")" "1"
-check "spoofed cursor not shown"   "$(pixel 91 102 108)" "#FFFFFF"
+check "spoofed cursor not shown"   "$(pixel 91 114 127)" "#FFFFFF"
 
 # 4. 50% loss on bob's sends: final position must still converge
 #    (throttle trailing send + 1 s state refresh)
@@ -60,7 +61,7 @@ run_bob "WB_UDP_LOSS=0.5"
 for i in $(seq 0 40); do DISPLAY=:92 xdotool mousemove $((100+i*20)) $((100+i*10+TB)); done
 # final packet may be lost; the 1 s state refresh repairs it: poll up to 6 s
 for i in $(seq 1 30); do
-    P=$(pixel 91 902 508); [ "$P" = "#4363D8" ] && break; sleep 0.2
+    P=$(pixel 91 914 527); [ "$P" = "#4363D8" ] && break; sleep 0.2
 done
 echo "info: converged after ~$((i*2/10)) s"
 check "converges under 50% loss"   "$P" "#4363D8"  # bob rejoined: user #3 color

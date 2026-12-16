@@ -187,6 +187,7 @@ void Host::onMessage(uint32_t id, Msg type, Reader& r) {
         case Msg::NoteCreate: handleNoteCreate(m, r); break;
         case Msg::NoteGrab: handleNoteGrab(m, r); break;
         case Msg::NoteRelease: handleNoteRelease(m, r); break;
+        case Msg::NoteDelete: handleNoteDelete(m, r); break;
         default: m.link->fail("unexpected message type");
     }
 }
@@ -354,13 +355,14 @@ void Host::onUdp(const char* data, size_t len, const sockaddr_in& from) {
     }
 }
 
-// body = everything after id+token: seq, x, y, flags (+ later extensions).
+// body = everything after id+token: seq, x, y, flags, tool (+ chunk).
 void Host::relayCursor(Member& m, const char* body, size_t bodyLen) {
     Reader r(body, bodyLen);
     uint32_t seq = r.u32();
     wb::Point p{r.f32(), r.f32()};
     uint8_t flags = r.u8();
-    if (!r.ok() || !wb::finitePoint(p)) return;
+    wb::CursorTool tool;
+    if (!r.ok() || !wb::finitePoint(p) || !wb::readCursorTool(r, tool)) return;
     if (flags & wb::cursor::kDrawing) {  // don't relay malformed previews
         wb::LiveChunk c;
         if (!wb::readLiveChunk(r, c)) return;
@@ -495,6 +497,24 @@ void Host::handleNoteRelease(Member& m, Reader& r) {
             releaseGrab(*n, m.id);
             return;
         }
+}
+
+// Anyone may delete any note. Its strokes go with it (also from the
+// snapshot that late joiners get); drags of it simply end.
+void Host::handleNoteDelete(Member& m, Reader& r) {
+    uint32_t id = r.u32();
+    if (!r.ok()) return m.link->fail("malformed NoteDelete");
+    auto it = std::find_if(notes_.begin(), notes_.end(),
+                           [id](const Note& n) { return n.id == id; });
+    if (it == notes_.end()) return;  // already gone (e.g. deleted twice)
+    notes_.erase(it);
+    strokes_.erase(std::remove_if(strokes_.begin(), strokes_.end(),
+                                  [id](const wb::Stroke& s) { return s.target == id; }),
+                   strokes_.end());
+    Writer w;
+    w.u32(id).u32(m.id);
+    broadcast(Msg::NoteRemoved, w);
+    WBLOG("host: #%u deleted note %u", m.id, id);
 }
 
 void Host::releaseGrab(Note& n, uint32_t user) {

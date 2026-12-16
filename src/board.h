@@ -88,6 +88,7 @@ private:
         bool hasSeq = false;
         uint32_t lastSeq = 0;
         gint64 lastHeard = 0;  // monotonic us
+        wb::CursorTool tool;   // what their cursor looks like
     };
 
     // --- TCP
@@ -117,12 +118,41 @@ private:
     void onNoteGrabbed(wb::Reader& r);
     void onNoteReleased(wb::Reader& r);
     void onNoteMove(wb::Reader& r);
+    void onNoteRemoved(wb::Reader& r);
     void createNote();
-    void updateHoverCursor(double x, double y);
+    void deleteNote(uint32_t id);
+    void startDrag(Note& n, double x, double y);
+    void endDrag(double x, double y);
+    void startStroke(uint32_t target, double x, double y);
+    void updateHover(double x, double y);
+
+    // --- 2x zoom view of one note (the only place to draw on notes)
+    void openZoom(uint32_t id);
+    void closeZoom();
+    Note* zoomed();  // the zoomed note, or nullptr
+    // Where the pointer is on the canvas: in the zoom view, the matching
+    // point on the real note (so others see my cursor over that note).
+    wb::Point canvasPointer(double x, double y);
+    static gboolean onKey(GtkWidget* w, GdkEventKey* e, gpointer self);
 
     // --- rendering
     static gboolean onDraw(GtkWidget* w, cairo_t* cr, gpointer self);
+    struct View { double scale = 1, ox = 0, oy = 0; };  // canvas -> widget px
+    View view() const;
+    void toCanvas(double& x, double& y) const;
+    wb::CursorTool myTool() const;
+    void toolChanged();
+    static gboolean onWindowState(GtkWidget* w, GdkEventWindowState* e, gpointer self);
+    static void onAreaResized(GtkWidget* w, GdkRectangle* a, gpointer self);
+    static gboolean onSnapTimer(gpointer self);
+    bool keep1x_ = true;     // canvas fits at 1:1: undo an automatic maximize
+    bool placing_ = false;   // the window is just opening
+    guint placingTimer_ = 0;
+    guint snapTimer_ = 0;
+    void paintScene(cairo_t* cr);
     void paintNote(cairo_t* cr, const Note& n);
+    void paintZoom(cairo_t* cr, const Note& n);
+    void paintNoteStrokes(cairo_t* cr, uint32_t noteId);  // vector, any scale
     void paintTargetOverlays(cairo_t* cr, uint32_t target, uint32_t bg);
     void commitToBase(const wb::Stroke& s);
     void commitToNote(const wb::Stroke& s);
@@ -180,10 +210,22 @@ private:
     std::vector<wb::Stroke> strokes_;  // every committed stroke, in order
     std::vector<std::unique_ptr<Note>> notes_;  // z-order: back() on top
 
-    // dragging a note by its bar
+    // dragging a note (press anywhere on it)
     uint32_t dragNote_ = 0;  // 0 = not dragging
     wb::Point dragOff_;      // cursor - note pos at grab time
-    bool hoverBar_ = false;  // pointer is over some note's drag bar
+
+    uint32_t pressNote_ = 0;    // pressed on, not moved past the threshold yet
+    wb::Point pressAt_;
+    guint pressTimer_ = 0;      // drag starts when it fires (button held)
+    void cancelPress();
+    void beginPressDrag();
+    static gboolean onPressHeld(gpointer p);
+
+    uint32_t zoomNote_ = 0;     // note shown in the 2x view, 0 = none
+    uint32_t hoverDelete_ = 0;  // note whose delete button is showing
+    int pointerShape_ = 0;      // current mouse cursor shape (see updateHover)
+    wb::Point screenPtr_;       // pointer in widget coordinates
+    bool screenPtrIn_ = false;
 
     // local drawing
     bool drawing_ = false;

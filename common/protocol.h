@@ -35,7 +35,6 @@ constexpr size_t kMaxRoomCodeLen = 16;
 constexpr size_t kMaxMembers = 32;
 constexpr size_t kMaxNotes = 256;
 constexpr float kNoteSize = 200.0f;  // sticky notes are square
-constexpr float kNoteBar = 24.0f;    // drag bar at the top of a note
 constexpr float kMinPenWidth = 0.5f;
 constexpr float kMaxPenWidth = 128.0f;  // eraser sizes go up to 80
 
@@ -48,6 +47,7 @@ enum class Msg : uint8_t {
     NoteCreate = 3,   // f32 x, f32 y                       (top-left corner)
     NoteGrab = 4,     // u32 note, f32 offX, f32 offY       (cursor - note pos)
     NoteRelease = 5,  // u32 note, f32 cursorX, f32 cursorY (final cursor)
+    NoteDelete = 6,   // u32 note
 
     // host -> client
     Welcome = 64,     // u32 id, u32 udpToken, u16 udpPort, u16 canvasW,
@@ -68,6 +68,7 @@ enum class Msg : uint8_t {
     HostLeaving = 73,   // u32 successor user id. The host is closing; the
                         // successor hosts the room from its own copy and
                         // everyone else re-joins it by room code.
+    NoteRemoved = 74,   // u32 note, u32 user  (note and its strokes are gone)
 };
 
 // UDP: low-latency, loss-tolerant traffic. Client -> host packets carry the
@@ -76,7 +77,8 @@ enum class Msg : uint8_t {
 enum class UMsg : uint8_t {
     // client -> host
     Hello = 1,   // u32 id, u32 token, u32 stamp   (registers address; keepalive)
-    Cursor = 2,  // u32 id, u32 token, u32 seq, f32 x, f32 y, u8 flags
+    Cursor = 2,  // u32 id, u32 token, u32 seq, f32 x, f32 y, u8 flags,
+                 // CursorTool (u8 tool, u32 color, f32 width)
                  // [+ LiveChunk if flags & kDrawing]
 
     // client -> broadcast (port kDiscoveryPort); no id/token
@@ -84,7 +86,8 @@ enum class UMsg : uint8_t {
 
     // host -> client
     HelloAck = 64,     // u32 stamp (echoed, lets the client measure RTT)
-    CursorRelay = 65,  // u32 id, u32 seq, f32 x, f32 y, u8 flags [+ chunk]
+    CursorRelay = 65,  // u32 id, u32 seq, f32 x, f32 y, u8 flags, CursorTool
+                       // [+ chunk]   (Cursor's body after id+token, unchanged)
     DiscoverReply = 66,  // u32 nonce, u32 instance, str room, str hostName,
                          // u16 tcpPort, u16 users   (host IP = datagram source)
     NoteMove = 67,  // u32 note, u32 moveSeq, f32 x, f32 y   (while dragged)
@@ -127,6 +130,8 @@ inline const char* msgName(Msg m) {
         case Msg::NoteGrabbed: return "NoteGrabbed";
         case Msg::NoteReleased: return "NoteReleased";
         case Msg::HostLeaving: return "HostLeaving";
+        case Msg::NoteDelete: return "NoteDelete";
+        case Msg::NoteRemoved: return "NoteRemoved";
     }
     return "?";
 }
@@ -138,6 +143,14 @@ struct Point {
 
 // What a stroke does: paint with its color, or erase what is under it.
 enum class Tool : uint8_t { Pen = 0, Eraser = 1 };
+
+// The sender's selected tool, so others can draw its cursor: the pen's color
+// (arrow) or the eraser's size (ring). Width is in canvas units.
+struct CursorTool {
+    Tool tool = Tool::Pen;
+    uint32_t color = 0;
+    float width = 1;
+};
 
 inline bool validTool(uint8_t t) { return t <= uint8_t(Tool::Eraser); }
 
@@ -431,6 +444,22 @@ inline bool readLiveChunk(Reader& r, LiveChunk& c) {
         if (!finitePoint(p)) return false;
     }
     return r.ok();
+}
+
+inline void writeCursorTool(Writer& w, const CursorTool& t) {
+    w.u8(uint8_t(t.tool)).u32(t.color & 0xFFFFFF).f32(t.width);
+}
+
+// False if truncated or invalid (unknown tool, width out of range).
+inline bool readCursorTool(Reader& r, CursorTool& t) {
+    uint8_t tool = r.u8();
+    t.color = r.u32() & 0xFFFFFF;
+    t.width = r.f32();
+    if (!r.ok() || tool > uint8_t(Tool::Eraser) || !std::isfinite(t.width) ||
+        t.width < kMinPenWidth || t.width > kMaxPenWidth)
+        return false;
+    t.tool = Tool(tool);
+    return true;
 }
 
 }  // namespace wb

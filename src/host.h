@@ -100,6 +100,7 @@ private:
     void handleNoteCreate(Member& m, wb::Reader& r);
     void handleNoteGrab(Member& m, wb::Reader& r);
     void handleNoteRelease(Member& m, wb::Reader& r);
+    void handleNoteDelete(Member& m, wb::Reader& r);
     void dragNotes(uint32_t user, wb::Point cursor);
 
     void onUdp(const char* data, size_t len, const sockaddr_in& from);

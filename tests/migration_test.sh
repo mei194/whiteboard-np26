@@ -40,7 +40,10 @@ sleep 1.5
 drag 91 100 100 600 150 20
 drag 92 100 600 900 650 20
 DISPLAY=:91 xdotool mousemove $NOTE_BTN click 1; sleep 0.3
-drag 93 520 320 650 380 15
+# carol draws on the note: double-click opens the 2x view, click outside closes
+DISPLAY=:93 xdotool mousemove 588 $((338+TB)) click --repeat 2 --delay 60 1; sleep 0.3
+drag 93 500 300 800 420 15
+DISPLAY=:93 xdotool mousemove 100 $((100+TB)) click 1
 sleep 0.5
 offcanvas 91 92 93
 canvas 92 "$OUT/before.png"
