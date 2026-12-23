@@ -1,6 +1,7 @@
 # Build output (make)
 /build/
 /whiteboard
+/tests/
 
 # Editor / OS clutter
 .vscode/

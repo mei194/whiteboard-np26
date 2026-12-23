@@ -11,8 +11,9 @@ Features:
 - create a room (random code) or join one by code - no IP addresses to type
 - free drawing in 6 colors and 4 widths, plus an eraser
 - every user's cursor is shown live on every screen
-- strokes appear on other screens *while* they are being drawn (UDP), then
-  are replaced by the exact stroke (TCP) when the pen lifts
+- strokes appear on other screens *while* they are being drawn (UDP), and
+  are committed exactly (TCP) in parts every 50 ms while drawing; where
+  strokes cross, the one that passed last is on top
 - yellow sticky notes: drag them from anywhere, double-click to draw on them
   in a 2x view, delete them with the button in their top-right corner; when
   several users drag the same note it follows the midpoint of their cursors
@@ -182,13 +183,16 @@ Datagrams with a wrong magic are dropped.
 | Type | Name | Payload |
 |---|---|---|
 | 1 | `Join` | `str room`, `str name`, `u32 prevRank` (0 = first join) |
-| 2 | `Stroke` | `u32 seq`, `u32 target`, `u8 tool`, `u32 color`, `f32 width`, `points` |
+| 2 | `Stroke` | `u32 seq`, `u32 first`, `u8 last`, `u32 target`, `u8 tool`, `u32 color`, `f32 width`, `points` |
 | 3 | `NoteCreate` | `f32 x`, `f32 y` (top-left corner) |
 | 4 | `NoteGrab` | `u32 note`, `f32 offX`, `f32 offY` (cursor − note position) |
 | 5 | `NoteRelease` | `u32 note`, `f32 cursorX`, `f32 cursorY` (final cursor) |
 | 6 | `NoteDelete` | `u32 note` |
 
 - `seq` is a per-user stroke counter; `(author, seq)` identifies a stroke.
+- A stroke is sent in parts while it is drawn (see 4.5): `first` is the index
+  of the part's first point within the stroke, `last` = 1 marks the final
+  part. `(author, seq, first)` identifies a part.
 - `target` 0 = canvas, otherwise a note id.
 - `tool` 0 = pen, 1 = eraser.
 - `color` is `0xRRGGBB` and is ignored for the eraser.
@@ -202,7 +206,7 @@ Datagrams with a wrong magic are dropped.
 | 65 | `Error` | `str message` (the connection is closed afterwards) |
 | 66 | `UserJoin` | `u32 id`, `u32 color`, `u32 rank`, `str name` |
 | 67 | `UserLeave` | `u32 id` |
-| 68 | `StrokeAdd` | `u32 author`, `u32 seq`, `u32 target`, `u8 tool`, `u32 color`, `f32 width`, `points` |
+| 68 | `StrokeAdd` | `u32 author`, `u32 seq`, `u32 first`, `u8 last`, `u32 target`, `u8 tool`, `u32 color`, `f32 width`, `points` |
 | 69 | `RoomClosed` | `str reason` (the connection is closed afterwards) |
 | 70 | `NoteAdd` | `u32 id`, `u32 creator`, `u32 moveSeq`, `f32 x`, `f32 y` (new notes go on top) |
 | 71 | `NoteGrabbed` | `u32 note`, `u32 user` (the note is raised to the top) |
@@ -331,15 +335,26 @@ Robustness against loss:
    is lost only if 4 datagrams in a row are lost. Receivers store points by
    index, so out-of-order chunks still land correctly; holes are drawn as
    straight segments.
-2. **Pen up:** the client sends the complete stroke over TCP (`Stroke`). It
-   keeps drawing it locally as *pending* until the host echoes it.
-3. The host appends the stroke to the room and sends `StrokeAdd` to
-   **everyone, the author included**. Every client applies strokes in the
-   same host order, so all canvases are identical.
-4. Receivers then **discard the preview** for that `(author, seq)` and draw
-   the exact stroke. Previews of older strokes from the same author are
-   discarded as well. UDP chunks that arrive later for an already final
-   stroke are ignored.
+2. **Parts over TCP:** while the pen is down, about every 50 ms the client
+   sends the points drawn since the last part as a `Stroke` part; each part
+   starts at the previous part's last point, so the round caps join them
+   seamlessly. **Pen up** sends the rest as the final part (`last = 1`; just
+   the end point again if nothing is left). The client keeps drawing sent
+   parts locally as *pending* until the host echoes them.
+3. The host appends each part to the room and sends `StrokeAdd` to
+   **everyone, the author included**. Every client applies parts in the
+   same host order, so all canvases are identical. Because parts are
+   ordered by when they were drawn (not by pen-up), where two strokes cross,
+   the one that passed last ends up on top - with a resolution of about one
+   part interval.
+4. Receivers then draw the exact part and stop previewing that much of the
+   stroke. On the final part the preview for that `(author, seq)` is
+   discarded, as are previews of older strokes from the same author; UDP
+   chunks that arrive later for an already final stroke are ignored.
+5. Strokes not committed yet (my unsent points and pending parts, other
+   users' previews) are painted segment by segment in the order they were
+   drawn, so the preview already shows the latest pass on top, on every
+   screen - the eraser's own included.
 
 Even under heavy simulated loss (`WB_UDP_LOSS=0.8`) the preview has gaps,
 but the final canvases are pixel-identical.

@@ -42,8 +42,9 @@ constexpr float kMaxPenWidth = 128.0f;  // eraser sizes go up to 80
 enum class Msg : uint8_t {
     // client -> host
     Join = 1,     // str room, str name, u32 prevRank (0 = first time)
-    Stroke = 2,   // u32 seq, u32 target, u8 tool, u32 color, f32 width,
-                  // points
+    Stroke = 2,   // u32 seq, u32 first, u8 last, u32 target, u8 tool,
+                  // u32 color, f32 width, points
+                  // (one part of a stroke; see Stroke below)
     NoteCreate = 3,   // f32 x, f32 y                       (top-left corner)
     NoteGrab = 4,     // u32 note, f32 offX, f32 offY       (cursor - note pos)
     NoteRelease = 5,  // u32 note, f32 cursorX, f32 cursorY (final cursor)
@@ -57,8 +58,8 @@ enum class Msg : uint8_t {
                       // rank = join order; the lowest remaining rank
                       // becomes host when the host leaves
     UserLeave = 67,   // u32 id
-    StrokeAdd = 68,   // u32 author, u32 seq, u32 target, u8 tool,
-                      // u32 color, f32 width, points
+    StrokeAdd = 68,   // u32 author, u32 seq, u32 first, u8 last,
+                      // u32 target, u8 tool, u32 color, f32 width, points
     RoomClosed = 69,  // str reason (connection is closed afterwards)
     NoteAdd = 70,       // u32 id, u32 creator, u32 moveSeq, f32 x, f32 y
                         // (new notes go on top)
@@ -156,9 +157,20 @@ inline bool validTool(uint8_t t) { return t <= uint8_t(Tool::Eraser); }
 
 // target == 0 means the main canvas; later steps use a note id.
 // Points are in the target's coordinate space.
+//
+// While the pen is down, the stroke is sent over TCP in parts, about every
+// kStrokePartUs, so the host orders strokes by when each piece was drawn
+// rather than by pen-up: where strokes cross, the one that passed last ends
+// up on top. Each part starts at the last point of the previous part (the
+// round caps join them seamlessly); the last part has last = true.
+// (author, seq, first) identifies a part.
+constexpr int64_t kStrokePartUs = 50000;
+
 struct Stroke {
     uint32_t author = 0;
     uint32_t seq = 0;  // per-author counter, identifies the stroke
+    uint32_t first = 0;  // index of pts[0] within the whole stroke
+    bool last = true;    // the final part (pen up)
     uint32_t target = 0;
     Tool tool = Tool::Pen;
     uint32_t color = 0;  // 0xRRGGBB (unused by the eraser)
@@ -340,11 +352,15 @@ private:
 // ------------------------------------------------------------ stroke codec
 // Client -> host form (author is implied by the connection).
 inline void writeStrokeBody(Writer& w, const Stroke& s) {
-    w.u32(s.seq).u32(s.target).u8(uint8_t(s.tool)).u32(s.color).f32(s.width);
+    w.u32(s.seq).u32(s.first).u8(s.last ? 1 : 0).u32(s.target).u8(uint8_t(s.tool)).u32(s.color).f32(s.width);
     w.points(s.pts);
 }
 inline bool readStrokeBody(Reader& r, Stroke& s) {
     s.seq = r.u32();
+    s.first = r.u32();
+    uint8_t last = r.u8();
+    if (s.first > kMaxStrokePoints || last > 1) return false;
+    s.last = last != 0;
     s.target = r.u32();
     uint8_t tool = r.u8();
     if (!validTool(tool)) return false;

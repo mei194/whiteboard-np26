@@ -89,27 +89,6 @@ void paintStroke(cairo_t* cr, const wb::Stroke& s, const uint32_t* screenBg) {
     cairo_restore(cr);
 }
 
-// Preview: a polyline through the points that arrived. A gap left by lost
-// datagrams becomes a straight segment until the TCP stroke replaces it.
-template <typename Live>
-void paintLive(cairo_t* cr, const Live& l, uint32_t screenBg) {
-    cairo_save(cr);
-    setupPen(cr, l.tool, l.color, l.width, &screenBg);
-    bool started = false;
-    for (size_t i = 0; i < l.pts.size(); ++i) {
-        if (!l.have[i]) continue;
-        if (!started) {
-            cairo_move_to(cr, l.pts[i].x, l.pts[i].y);
-            cairo_line_to(cr, l.pts[i].x, l.pts[i].y);  // a lone point -> dot
-            started = true;
-        } else {
-            cairo_line_to(cr, l.pts[i].x, l.pts[i].y);
-        }
-    }
-    cairo_stroke(cr);
-    cairo_restore(cr);
-}
-
 // Another user's pointer as they see it: with the pen, an arrow in the pen's
 // color; with the eraser, a ring of the eraser's size (times zoom). Plus a
 // name tag in the user's own color, so the users stay easy to tell apart.
@@ -569,19 +548,30 @@ void Board::onMessage(Msg type, Reader& r) {
         case Msg::StrokeAdd: {
             wb::Stroke s;
             if (!wb::readStrokeFull(r, s)) return link_->fail("malformed StrokeAdd");
-            if (s.author == myId_) pending_.erase(s.seq);  // TCP truth arrived
+            if (s.author == myId_) {  // TCP truth arrived
+                pending_.erase({s.seq, s.first});
+                pendingTimes_.erase({s.seq, s.first});
+            }
             auto it = users_.find(s.author);
             if (it != users_.end()) {
-                // The exact stroke replaces the UDP preview. A user's strokes
-                // arrive in order, so every older preview is obsolete too.
+                // The exact part replaces that much of the UDP preview. A
+                // user's strokes arrive in order, so every older preview is
+                // obsolete too.
                 User& u = it->second;
-                auto lv = u.live.find(s.seq);
-                if (lv != u.live.end())
-                    WBLOG("board: stroke %u:%u final %zu pts, preview had %zu",
-                          s.author, s.seq, s.pts.size(), lv->second.received);
-                u.live.erase(u.live.begin(), u.live.upper_bound(s.seq));
-                u.hasFinal = true;
-                u.finalSeq = s.seq;
+                if (s.last) {
+                    auto lv = u.live.find(s.seq);
+                    if (lv != u.live.end())
+                        WBLOG("board: stroke %u:%u final, preview had %zu pts",
+                              s.author, s.seq, lv->second.received);
+                    u.live.erase(u.live.begin(), u.live.upper_bound(s.seq));
+                    u.hasFinal = true;
+                    u.finalSeq = s.seq;
+                } else {
+                    u.live.erase(u.live.begin(), u.live.lower_bound(s.seq));
+                    LiveStroke& l = u.live[s.seq];  // may precede any chunk
+                    l.target = s.target;
+                    l.committed = std::max(l.committed, size_t(s.first) + s.pts.size());
+                }
             }
             if (s.target == 0) commitToBase(s);
             else commitToNote(s);
@@ -833,11 +823,14 @@ void Board::applyLiveChunk(User& u, const wb::LiveChunk& c) {
     if (l.pts.size() < end) {
         l.pts.resize(end);
         l.have.resize(end, 0);
+        l.t.resize(end, 0);
     }
+    gint64 now = g_get_monotonic_time();
     for (size_t i = 0; i < c.pts.size(); ++i) {
         size_t k = c.first + i;
         if (!l.have[k]) {
             l.have[k] = 1;
+            l.t[k] = now;
             ++l.received;
         }
         l.pts[k] = c.pts[i];
@@ -971,7 +964,12 @@ void Board::onNoteRemoved(Reader& r) {
     auto onIt = [id](const wb::Stroke& s) { return s.target == id; };
     strokes_.erase(std::remove_if(strokes_.begin(), strokes_.end(), onIt), strokes_.end());
     for (auto p = pending_.begin(); p != pending_.end();)
-        p = p->second.target == id ? pending_.erase(p) : std::next(p);
+        if (p->second.target == id) {
+            pendingTimes_.erase(p->first);
+            p = pending_.erase(p);
+        } else {
+            ++p;
+        }
     for (auto& [uid, u] : users_)
         for (auto l = u.live.begin(); l != u.live.end();)
             l = l->second.target == id ? u.live.erase(l) : std::next(l);
@@ -1140,13 +1138,81 @@ gboolean Board::onDraw(GtkWidget*, cairo_t* cr, gpointer p) {
 
 // Strokes that are not in a layer yet, for one target (0 = canvas):
 // my pending + current strokes and other users' UDP previews.
+//
+// They are painted one segment at a time, in the order the segments were
+// drawn (local time: when I added the point, or when its datagram arrived),
+// so where two in-flight strokes cross, whichever passed there last is on
+// top - on every screen, the eraser's own included. Consecutive segments of
+// the same stroke are joined into one path. Opaque segments with round caps
+// look exactly like one polyline with round joins.
 void Board::paintTargetOverlays(cairo_t* cr, uint32_t target, uint32_t bg) {
-    for (auto& [seq, s] : pending_)
-        if (s.target == target) paintStroke(cr, s, &bg);
-    if (drawing_ && current_.target == target) paintStroke(cr, current_, &bg);
+    struct Src {
+        const std::vector<wb::Point>* pts;
+        const std::vector<uint8_t>* have;  // nullptr: every point is there
+        const std::vector<gint64>* t;      // nullptr / short: time 0
+        wb::Tool tool;
+        uint32_t color;
+        float width;
+        size_t from;  // points before this are committed already
+    };
+    std::vector<Src> srcs;
+    for (auto& [seq, s] : pending_) {
+        if (s.target != target) continue;
+        auto t = pendingTimes_.find(seq);
+        srcs.push_back({&s.pts, nullptr, t != pendingTimes_.end() ? &t->second : nullptr,
+                        s.tool, s.color, s.width, 0});
+    }
     for (auto& [id, u] : users_)
         for (auto& [seq, l] : u.live)
-            if (l.target == target) paintLive(cr, l, bg);
+            if (l.target == target)
+                srcs.push_back({&l.pts, &l.have, &l.t, l.tool, l.color, l.width,
+                                l.committed ? l.committed - 1 : 0});
+    if (drawing_ && current_.target == target)
+        srcs.push_back({&current_.pts, nullptr, &currentTimes_, current_.tool,
+                        current_.color, current_.width,
+                        partSentUpTo_ ? partSentUpTo_ - 1 : 0});
+    if (srcs.empty()) return;
+
+    struct Seg {
+        gint64 t;
+        uint32_t src;
+        uint32_t a, b;  // point indices; a == b: a lone dot
+    };
+    std::vector<Seg> segs;
+    for (uint32_t k = 0; k < srcs.size(); ++k) {
+        const Src& sr = srcs[k];
+        long prev = -1;
+        for (size_t i = sr.from; i < sr.pts->size(); ++i) {
+            if (sr.have && !(*sr.have)[i]) continue;
+            gint64 t = sr.t && i < sr.t->size() ? (*sr.t)[i] : 0;
+            // a gap left by lost datagrams is bridged by a straight segment
+            segs.push_back({t, k, uint32_t(prev < 0 ? i : size_t(prev)), uint32_t(i)});
+            prev = long(i);
+        }
+    }
+    // Ties keep the order above: pending, remote previews, then my pen.
+    std::stable_sort(segs.begin(), segs.end(),
+                     [](const Seg& x, const Seg& y) { return x.t < y.t; });
+
+    for (size_t i = 0; i < segs.size();) {
+        const Src& sr = srcs[segs[i].src];
+        const auto& pts = *sr.pts;
+        cairo_save(cr);
+        setupPen(cr, sr.tool, sr.color, sr.width, &bg);
+        cairo_new_path(cr);
+        cairo_move_to(cr, pts[segs[i].a].x, pts[segs[i].a].y);
+        cairo_line_to(cr, pts[segs[i].b].x, pts[segs[i].b].y);
+        uint32_t last = segs[i].b;
+        size_t j = i + 1;
+        for (; j < segs.size() && segs[j].src == segs[i].src; ++j) {
+            if (segs[j].a != last) cairo_move_to(cr, pts[segs[j].a].x, pts[segs[j].a].y);
+            cairo_line_to(cr, pts[segs[j].b].x, pts[segs[j].b].y);
+            last = segs[j].b;
+        }
+        cairo_stroke(cr);
+        cairo_restore(cr);
+        i = j;
+    }
 }
 
 // A note's committed strokes as vectors (sharp at any zoom). The eraser
@@ -1337,6 +1403,9 @@ void Board::startStroke(uint32_t target, double x, double y) {
     current_.tool = tool;
     current_.color = penColor;
     current_.width = tool == wb::Tool::Eraser ? eraserWidth : penWidth;
+    currentTimes_.clear();
+    partSentUpTo_ = 0;
+    lastPartSent_ = g_get_monotonic_time();
     liveSentUpTo_ = 0;
     liveHistory_.clear();
     addPoint(x, y, true);
@@ -1426,8 +1495,32 @@ void Board::addPoint(double x, double y, bool force) {
         if (dx * dx + dy * dy < minStep * minStep) return;  // skip jitter
     }
     if (pts.size() >= wb::kMaxStrokePoints) return;
+    gint64 now = g_get_monotonic_time();
     pts.push_back(pt);
+    currentTimes_.push_back(now);
+    // Commit what is drawn so far now and then, so the host orders it by
+    // when it was drawn (see wb::kStrokePartUs). A part has >= 2 points.
+    size_t from = partSentUpTo_ ? partSentUpTo_ - 1 : 0;
+    if (drawing_ && now - lastPartSent_ >= wb::kStrokePartUs && pts.size() - from >= 2)
+        sendPart(false);
     gtk_widget_queue_draw(area_);
+}
+
+void Board::sendPart(bool last) {
+    const auto& pts = current_.pts;
+    size_t from = partSentUpTo_ ? partSentUpTo_ - 1 : 0;  // shares the joint
+    wb::Stroke part = current_;
+    part.first = uint32_t(from);
+    part.last = last;
+    part.pts.assign(pts.begin() + from, pts.end());
+    std::vector<gint64> times(currentTimes_.begin() + std::min(from, currentTimes_.size()),
+                              currentTimes_.end());
+    sendStroke(part);
+    PartKey key{part.seq, part.first};
+    pendingTimes_[key] = std::move(times);
+    pending_[key] = std::move(part);
+    partSentUpTo_ = pts.size();
+    lastPartSent_ = g_get_monotonic_time();
 }
 
 void Board::finishStroke() {
@@ -1437,9 +1530,10 @@ void Board::finishStroke() {
     drawing_ = false;
     sendCursorBurst();  // pen-up state
     if (current_.pts.empty()) return;
-    sendStroke(current_);
-    pending_[current_.seq] = std::move(current_);
+    sendPart(true);  // the rest, or just the end point again
     current_ = wb::Stroke{};
+    currentTimes_.clear();
+    partSentUpTo_ = 0;
     gtk_widget_queue_draw(area_);
 }
 

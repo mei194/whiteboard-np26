@@ -58,6 +58,8 @@ private:
         float width = 3;
         std::vector<wb::Point> pts;
         std::vector<uint8_t> have;  // which indices arrived
+        std::vector<gint64> t;      // when each point arrived (monotonic us)
+        size_t committed = 0;  // points already received as TCP parts
         size_t received = 0;
     };
 
@@ -96,6 +98,7 @@ private:
     void onWelcome(wb::Reader& r);
     void onLinkClosed(const std::string& reason);
     void sendStroke(const wb::Stroke& s);
+    void sendPart(bool last);  // the points of current_ not sent over TCP yet
     void clearRoom();  // forget the room state (a new snapshot follows)
     void end(const std::string& reason);
 
@@ -153,6 +156,8 @@ private:
     void paintNote(cairo_t* cr, const Note& n);
     void paintZoom(cairo_t* cr, const Note& n);
     void paintNoteStrokes(cairo_t* cr, uint32_t noteId);  // vector, any scale
+    // In-flight strokes are painted segment by segment in the order the
+    // segments were drawn, so where strokes cross, the latest one is on top.
     void paintTargetOverlays(cairo_t* cr, uint32_t target, uint32_t bg);
     void commitToBase(const wb::Stroke& s);
     void commitToNote(const wb::Stroke& s);
@@ -230,8 +235,14 @@ private:
     // local drawing
     bool drawing_ = false;
     wb::Stroke current_;
+    std::vector<gint64> currentTimes_;  // when each point of current_ was added
+    size_t partSentUpTo_ = 0;  // points of current_ already sent as TCP parts
+    gint64 lastPartSent_ = 0;  // monotonic us
     size_t liveSentUpTo_ = 0;  // points of current_ already sent over UDP
     std::deque<size_t> liveHistory_;  // first new point of recent packets
-    std::map<uint32_t, wb::Stroke> pending_;  // sent, not yet echoed (by seq)
+    // stroke parts sent, not yet echoed, by (seq, first)
+    using PartKey = std::pair<uint32_t, uint32_t>;
+    std::map<PartKey, wb::Stroke> pending_;
+    std::map<PartKey, std::vector<gint64>> pendingTimes_;  // their point times
     uint32_t nextSeq_ = 1;
 };
