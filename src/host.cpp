@@ -423,9 +423,9 @@ void Host::raiseNote(uint32_t id) {
     notes_.push_back(std::move(n));
 }
 
-// The midpoint rule: each grabber "wants" the note at (cursor - offset); the
-// note goes to the average of those, i.e. it follows the midpoint of all
-// grabbers' cursors.
+// The centroid rule: each grabber "wants" the note at (cursor - offset); the
+// note goes to the average of those, i.e. it follows the centroid of the
+// cursors that hold it right now. Nobody else's cursor counts.
 void Host::placeNote(Note& n) {
     if (n.grabs.empty()) return;
     wb::Point sum;
@@ -518,12 +518,15 @@ void Host::handleNoteDelete(Member& m, Reader& r) {
 }
 
 void Host::releaseGrab(Note& n, uint32_t user) {
-    placeNote(n);  // includes the leaving user's last cursor
+    // The last one to let go leaves the note where they dropped it.
+    if (n.grabs.size() == 1) placeNote(n);
     n.grabs.erase(std::remove_if(n.grabs.begin(), n.grabs.end(),
                                  [user](const Grab& g) { return g.user == user; }),
                   n.grabs.end());
-    // The remaining grabbers now "want" the note where it is: no jump.
-    for (Grab& g : n.grabs) g.off = {g.cur.x - n.pos.x, g.cur.y - n.pos.y};
+    // Otherwise it goes to the centroid of those still holding it. Their grab
+    // points are kept, so a single remaining user has it under their cursor
+    // exactly where they grabbed it.
+    placeNote(n);
     ++n.moveSeq;
     Writer w;
     w.u32(n.id).u32(user).u32(n.moveSeq).f32(n.pos.x).f32(n.pos.y);

@@ -7,7 +7,7 @@
 // UDP: cursor + live-stroke relay (validated by token + source IP, stale packets dropped).
 // Notes: users grab a note over TCP; while grabbed, every cursor packet of a
 // grabber moves it to the average of (cursor - grab offset) over all its
-// grabbers (= it follows the midpoint of their cursors), broadcast over UDP.
+// grabbers (= it follows the centroid of their cursors), broadcast over UDP.
 // The final position after a release is sent over TCP.
 #pragma once
 

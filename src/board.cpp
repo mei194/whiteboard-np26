@@ -871,7 +871,7 @@ void Board::raiseNote(uint32_t id) {
 
 // While I am the only one holding a note (or my grab is not confirmed yet),
 // it follows my cursor locally with zero latency and host updates for it are
-// ignored. As soon as someone else also holds it, the host's midpoint wins.
+// ignored. As soon as someone else also holds it, the host's centroid wins.
 bool Board::predicting(const Note& n) const {
     for (uint32_t u : n.grabbers)
         if (u != myId_) return false;
@@ -916,8 +916,10 @@ void Board::onNoteReleased(Reader& r) {
         n->moveSeq = seq;
         n->pos = pos;
     }
-    // Still dragging it myself (someone else let go): continue from here.
-    if (dragNote_ == id) dragOff_ = {myCursor_.x - n->pos.x, myCursor_.y - n->pos.y};
+    // Now I am the only one holding it: it is back under my cursor, where I
+    // grabbed it. (With others still on it, the host's centroid stands.)
+    if (dragNote_ == id && predicting(*n))
+        n->pos = wb::clampNotePos({myCursor_.x - dragOff_.x, myCursor_.y - dragOff_.y});
     gtk_widget_queue_draw(area_);
 }
 
@@ -987,7 +989,10 @@ void Board::onNoteRemoved(Reader& r) {
 
 void Board::startDrag(Note& n, double x, double y) {
     dragNote_ = n.id;
-    dragOff_ = {float(x) - n.pos.x, float(y) - n.pos.y};
+    // Clamped like the host does: if someone else moved the note between my
+    // press and now, the press point may no longer be on it.
+    dragOff_ = {std::clamp(float(x) - n.pos.x, 0.0f, wb::kNoteSize),
+                std::clamp(float(y) - n.pos.y, 0.0f, wb::kNoteSize)};
     Writer w;
     w.u32(n.id).f32(dragOff_.x).f32(dragOff_.y);
     link_->send(Msg::NoteGrab, w);

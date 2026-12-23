@@ -16,7 +16,7 @@ Features:
   strokes cross, the one that passed last is on top
 - yellow sticky notes: drag them from anywhere, double-click to draw on them
   in a 2x view, delete them with the button in their top-right corner; when
-  several users drag the same note it follows the midpoint of their cursors
+  several users drag the same note it follows the centroid of their cursors
 - if the host leaves, the earliest-joined user takes over the room
 
 Fixed 1280x720 canvas; no zoom, pan or text, by design. The window is
@@ -411,21 +411,24 @@ pen stroke.
    pos = average over grabbers i of (cursor_i − offset_i)   (clamped to the canvas)
    ```
 
-   so the note follows the **midpoint of the grabbers' cursors**. It
+   so the note follows the **centroid of the grabbers' cursors**. It
    broadcasts `NoteMove(note, ++moveSeq, pos)` over UDP. Clients ignore any
    `NoteMove` whose `moveSeq` is not newer than the last one applied.
-3. `NoteRelease(note, finalCursor)` over TCP. The host computes the final
-   position, removes the grab and broadcasts `NoteReleased` with the
+3. `NoteRelease(note, finalCursor)` over TCP. The host removes the grab,
+   recomputes the position and broadcasts `NoteReleased` with the
    authoritative position, which corrects any lost `NoteMove`.
 
-**No jumps.** A new grabber's cursor is initialised to "where the note is
-now". When a grabber leaves, the remaining grabbers' offsets are re-based.
-Either way the note never jumps when the set of grabbers changes.
+**Only current holders count.** When a grabber lets go (or leaves the room),
+the note moves at once to the centroid of the cursors still holding it. The
+remaining grabbers keep their original offsets, so when one is left the note
+is back under that cursor, at the point where they grabbed it. When the last
+one lets go, the note stays where it was dropped. A new grabber's cursor is
+initialised to "where the note is now", so joining a drag causes no jump.
 
 **Local prediction.** While a user is the only grabber, their client moves
 the note under the cursor with zero latency and ignores the host's slightly
 older `NoteMove`s. As soon as someone else also grabs it, all clients follow
-the host's midpoint.
+the host's centroid.
 
 ### 4.8 Leaving and host migration
 
@@ -490,7 +493,7 @@ tests/step3_test.sh       # UDP cursors, forged packet rejected, 50 % loss
 tests/step4_test.sh       # live preview, exact stroke under 80 % loss
 tests/eraser_test.sh      # eraser preview, order, snapshot
 tests/discovery_test.sh   # create/join by code, 2 rooms on 1 machine, lobby UI
-tests/notes_test.sh       # notes: delete button, 2x view, drag, midpoint, delete, snapshot
+tests/notes_test.sh       # notes: delete button, 2x view, drag, centroid, delete, snapshot
 tests/resize_test.sh      # scaled window: letterbox, input mapping, zoom shade, snapping
 tests/cursor_test.sh      # remote cursor: pen color arrow, eraser ring
 tests/migration_test.sh   # host leaves twice, then the room closes
